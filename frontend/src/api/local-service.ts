@@ -2,6 +2,7 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import * as recheckDomain from '@/domain/recheck'
 
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
 
@@ -63,15 +64,25 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const hold = meta.hold
   if (hold && action === hold.action) {
     const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
+    const sourceField = hold.source_match_field ?? hold.match_field
+    const blockingStatuses = Array.isArray(hold.source_status) ? hold.source_status : [hold.source_status]
+    const blocked =
+      !link ||
+      listRows(hold.source).some(
+        (sourceRow) =>
+          String(sourceRow[sourceField] ?? '').includes(String(link)) &&
+          blockingStatuses.includes(String(sourceRow.status)),
+      )
+    if (blocked) {
       return { ok: false, message: hold.message }
     }
   }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
+  const settledStatuses = [lastStatus, '已确认', '已完成']
   const updated: EntryRow = {
     ...rows[index],
     status: target,
-    pending: target !== lastStatus && target !== '已确认',
+    pending: !settledStatuses.includes(target),
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
   }
   const next = [...rows]
@@ -84,6 +95,9 @@ export function runAction(key: string, id: number, action: string): ActionResult
   }
   if (key === 'bundle' && action === '确认捆包') {
     syncChunksOnBundleConfirm(updated)
+  }
+  if (key === 'chunk' && action === '确认分片') {
+    syncRecheckSummariesOnEvidenceChange(updated)
   }
 
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
@@ -126,6 +140,21 @@ function syncChunksOnBundleConfirm(bundle: EntryRow): void {
     return row
   })
   saveRows('chunk', updatedChunks)
+}
+
+// 剖面分片证据变化后，实时重算并回写相关进行中复核的汇总，避免清单上的待复核/阻塞数过期。
+function syncRecheckSummariesOnEvidenceChange(chunk: EntryRow): void {
+  const bundleName = String(chunk['所属捆包'] || '').trim()
+  if (!bundleName) return
+  const rechecks = listRows(recheckDomain.MODULE)
+  if (!rechecks.length) return
+  const next = rechecks.map((row) =>
+    recheckDomain.OPEN_STATUSES.includes(String(row.status)) &&
+    String(row['关联捆包'] || '').includes(bundleName)
+      ? recheckDomain.refreshRowSummary(row)
+      : row,
+  )
+  saveRows(recheckDomain.MODULE, next)
 }
 
 export function batchCreate(key: string, entries: Record<string, string>[]): { results: ActionResult[]; successCount: number } {
@@ -259,4 +288,97 @@ export function getAggregations(key: string): Record<string, unknown> | null {
     return domain.aggregations(listRows(key))
   }
   return null
+}
+
+// ---- 生产资产复核 ----
+
+export function recheckViews() {
+  return recheckDomain.listRecheckViews()
+}
+
+export function getRecheckView(id: number) {
+  const row = listRows(recheckDomain.MODULE).find((item) => Number(item.id) === id)
+  return row ? recheckDomain.buildView(row) : null
+}
+
+export type RecheckImportResult = {
+  ok: boolean
+  message: string
+  id?: number
+  blocked?: number
+  actionable?: number
+}
+
+// 导入一份真实生产资产复核清单：校验通过后落一条复核，结论汇总回写在该捆包的待复核清单上。
+export function importRecheck(text: string, owner: string): RecheckImportResult {
+  const parsed = recheckDomain.parseChecklist(text)
+  if (!parsed.ok) return { ok: false, message: parsed.error }
+  const issues = recheckDomain.validateImport(parsed.doc)
+  if (issues.length) return { ok: false, message: `导入被拒绝：${issues.join('；')}` }
+  const row = recheckDomain.buildRecheckRow(parsed.doc, owner)
+  saveRows(recheckDomain.MODULE, [...listRows(recheckDomain.MODULE), row])
+  const view = recheckDomain.buildView(row)
+  return {
+    ok: true,
+    message: `已绑定捆包“${parsed.doc.bundleName}”并锁定发行 ${parsed.doc.releaseVersion}，共 ${view.counts.total} 个入口，可复测 ${view.counts.actionable} 个、阻塞 ${view.counts.blocked} 个`,
+    id: Number(row.id),
+    blocked: view.counts.blocked,
+    actionable: view.counts.actionable,
+  }
+}
+
+export function sampleRecheckChecklist(bundleName: string, releaseVersion: string): string {
+  return JSON.stringify(recheckDomain.sampleChecklist(bundleName, releaseVersion), null, 2)
+}
+
+// 复核动作闸口：发起/完成都要先过领域前置条件，再走统一状态流转。
+export function runRecheckAction(id: number, action: string): ActionResult {
+  const rows = listRows(recheckDomain.MODULE)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) return { ok: false, message: `没有找到编号为 ${id} 的资产复核` }
+  const gate = recheckDomain.actionGate(rows[index], action)
+  if (gate) return { ok: false, message: gate }
+  return runAction(recheckDomain.MODULE, id, action)
+}
+
+export function markRecheckEntry(id: number, resourcePath: string, outcome: recheckDomain.RecheckOutcome): ActionResult {
+  const rows = listRows(recheckDomain.MODULE)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) return { ok: false, message: `没有找到编号为 ${id} 的资产复核` }
+  const result = recheckDomain.markEntry(rows[index], resourcePath, outcome)
+  if (!result.ok || !result.row) return { ok: false, message: result.message }
+  const next = [...rows]
+  next[index] = result.row
+  saveRows(recheckDomain.MODULE, next)
+  return { ok: true, message: result.message }
+}
+
+export function resetRecheckEntry(id: number, resourcePath: string): ActionResult {
+  const rows = listRows(recheckDomain.MODULE)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) return { ok: false, message: `没有找到编号为 ${id} 的资产复核` }
+  const result = recheckDomain.resetEntry(rows[index], resourcePath)
+  if (!result.ok || !result.row) return { ok: false, message: result.message }
+  const next = [...rows]
+  next[index] = result.row
+  saveRows(recheckDomain.MODULE, next)
+  return { ok: true, message: result.message }
+}
+
+// 资源捆包工作台读取：该捆包当前挂着哪些进行中的复核（待复核清单回写入口）。
+export function bundleRecheckSummary(bundleName: string) {
+  return recheckDomain
+    .openRechecksForBundle(bundleName)
+    .map((row) => recheckDomain.buildView(row))
+    .map((view) => ({
+      id: Number(view.row.id),
+      code: String(view.row['复核编号']),
+      pinnedVersion: view.pinnedVersion,
+      status: String(view.row.status),
+      evidenceState: view.evidenceState,
+      actionable: view.counts.actionable,
+      done: view.counts.done,
+      blocked: view.counts.blocked,
+      laterVersions: view.laterVersions,
+    }))
 }

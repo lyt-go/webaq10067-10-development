@@ -51,6 +51,29 @@
       </div>
     </div>
 
+    <div v-if="isBundle && bundleRechecks.length" class="recheck-panel" data-testid="bundle-recheck-panel">
+      <h3>待复核清单（生产资产复核回写）</h3>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr><th>复核编号</th><th>锁定发行</th><th>复核状态</th><th>证据状态</th><th>待复测</th><th>已完成</th><th>阻塞</th><th>并发新发行</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in bundleRechecks" :key="item.code" :data-testid="`bundle-recheck-${item.code}`">
+              <td>{{ item.code }}</td>
+              <td>{{ item.pinnedVersion }}</td>
+              <td>{{ item.status }}</td>
+              <td>{{ item.evidenceState }}</td>
+              <td>{{ item.actionable }}</td>
+              <td>{{ item.done }}</td>
+              <td>{{ item.blocked }}</td>
+              <td>{{ item.laterVersions.length ? item.laterVersions.join('、') + '（保持原领用）' : '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <p class="status-legend">
       <span v-for="item in statusSummary" :key="item.status" class="legend-item">
         {{ item.status }}：{{ item.count }}
@@ -144,11 +167,13 @@ import {
   runAction as applyAction,
   batchAction as batchActionService,
   resetModule as resetModuleService,
+  bundleRecheckSummary,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isBundle = props.moduleKey === 'bundle'
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
@@ -160,6 +185,7 @@ const createValues = ref<Record<string, string>>({})
 const crossModuleData = ref<{ name: string; count: number }[]>([])
 const aggregationData = ref<Record<string, unknown> | null>(null)
 const anomalies = ref<{ rowId: number; message: string }[]>([])
+const bundleRechecks = ref<ReturnType<typeof bundleRecheckSummary>>([])
 
 const flatAggregations = computed(() => {
   if (!aggregationData.value) return {}
@@ -304,6 +330,23 @@ async function loadAnomalies() {
   } catch { /* ignore */ }
 }
 
+async function loadBundleRechecks() {
+  if (!isBundle) {
+    bundleRechecks.value = []
+    return
+  }
+  try {
+    const summaries: ReturnType<typeof bundleRecheckSummary> = []
+    for (const row of listEntries('bundle').items) {
+      const name = String(row['捆包名称'] ?? '')
+      for (const item of bundleRecheckSummary(name)) {
+        if (!summaries.some((existing) => existing.code === item.code)) summaries.push(item)
+      }
+    }
+    bundleRechecks.value = summaries
+  } catch { /* ignore */ }
+}
+
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
@@ -313,7 +356,7 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
-    await Promise.all([loadCrossModuleData(), loadAggregations(), loadAnomalies()])
+    await Promise.all([loadCrossModuleData(), loadAggregations(), loadAnomalies(), loadBundleRechecks()])
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
@@ -323,18 +366,19 @@ onMounted(reload)
 </script>
 
 <style scoped>
-.cross-module-panel, .aggregation-panel, .anomaly-panel {
+.cross-module-panel, .aggregation-panel, .anomaly-panel, .recheck-panel {
   background: #f8fafc;
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   padding: 16px;
   margin-bottom: 16px;
 }
-.cross-module-panel h3, .aggregation-panel h3, .anomaly-panel h3 {
+.cross-module-panel h3, .aggregation-panel h3, .anomaly-panel h3, .recheck-panel h3 {
   margin: 0 0 12px;
   font-size: 14px;
   color: #475569;
 }
+.recheck-panel { background: #fffbeb; border-color: #f0d9a8; }
 .cross-grid, .agg-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));

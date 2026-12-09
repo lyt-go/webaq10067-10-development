@@ -17,7 +17,14 @@ export type ModuleMeta = {
   statuses: string[]
   actions: string[]
   actionTargets: Record<string, string>
-  hold?: { action: string; source: string; match_field: string; source_status: string; message: string } | null
+  hold?: {
+    action: string
+    source: string
+    match_field: string
+    source_status: string | string[]
+    source_match_field?: string
+    message: string
+  } | null
   metrics: string[]
 }
 

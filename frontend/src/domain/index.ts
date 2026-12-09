@@ -16,6 +16,7 @@ import * as tree from './tree'
 import * as report from './report'
 import * as baseline from './baseline'
 import * as compare from './compare'
+import * as recheck from './recheck'
 
 const DOMAINS = {
   profile,
@@ -36,6 +37,7 @@ const DOMAINS = {
   report,
   baseline,
   compare,
+  recheck,
 }
 
 export function domainFor(key: string) {
